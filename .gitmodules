@@ -1,0 +1,3 @@
+[submodule "upstream/phononNVDA"]
+	path = upstream/phononNVDA
+	url = https://github.com/OnjLouis/phononNVDA.git

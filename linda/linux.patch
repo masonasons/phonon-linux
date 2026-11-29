@@ -1,0 +1,189 @@
+diff --git a/addon/globalPlugins/phononLocalSettings/__init__.py b/addon/globalPlugins/phononLocalSettings/__init__.py
+index fb3bae1..3c9804a 100644
+--- a/addon/globalPlugins/phononLocalSettings/__init__.py
++++ b/addon/globalPlugins/phononLocalSettings/__init__.py
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: GPL-2.0-or-later
+ import os
+ from pathlib import Path
++import sys
+ import threading
+ 
+ import addonHandler
+@@ -256,20 +257,28 @@ class PhononSettingsPanel(gui.settingsDialogs.SettingsPanel):
+         self.Bind(wx.EVT_WINDOW_DESTROY, self.onBackendDestroy)
+         self.imports = helper.addItem(wx.Button(self, label=_("&Manage imported voices...")))
+         self.imports.Bind(wx.EVT_BUTTON, self.onManage)
++        self.interval = None
++        # The signed releases are Windows builds, so Linux has no updater to configure.
++        if sys.platform == "win32":
++            self.makeUpdateSettings(helper)
++        self.help = helper.addItem(wx.Button(self, label=_("&Help")))
++        self.help.Bind(wx.EVT_BUTTON, self.onHelp)
++
++    def makeUpdateSettings(self, helper):
+         self.interval = helper.addLabeledControl(_("Check for &updates:"), wx.Choice,
+                                                choices=[_("Never"), _("Hourly"), _("Daily")])
+         self.interval.SetName(_("Check for updates"))
+         self.interval.SetSelection(_settings.INTERVALS.index(_settings.update_interval()))
+         self.check = helper.addItem(wx.Button(self, label=_("&Check for updates now")))
+         self.check.Bind(wx.EVT_BUTTON, self.onCheck)
+-        self.help = helper.addItem(wx.Button(self, label=_("&Help")))
+-        self.help.Bind(wx.EVT_BUTTON, self.onHelp)
+ 
+     def onSave(self):
+         _settings.save_use_gpu(self.gpu.GetValue())
+         index = self.adapter.GetSelection()
+         if 0 <= index < len(self._adapterIds):
+             _settings.save_gpu_adapter(self._adapterIds[index])
++        if self.interval is None:
++            return
+         value = _settings.INTERVALS[self.interval.GetSelection()]
+         _settings.save_interval(value)
+         if _updater is not None:
+@@ -362,8 +371,11 @@ class PhononSettingsPanel(gui.settingsDialogs.SettingsPanel):
+     def onHelp(self, event):
+         addon = addonHandler.getCodeAddon()
+         path = addon.getDocFilePath() if addon is not None else None
+-        if path:
++        if path and sys.platform == "win32":
+             os.startfile(path)
++        elif path:
++            from linuxPlatform.windowsOnly import startfile
++            startfile(path)
+         else:
+             gui.messageBox(_("The Phonon manual could not be found."), _("Phonon help"), wx.OK | wx.ICON_ERROR)
+ 
+@@ -378,9 +390,10 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
+             return
+         _settings.update_interval()
+         _settings.use_gpu()
+-        self._updater = GitHubReleaseUpdater("phononLocal", "Phonon", "OnjLouis", "phononNVDA")
+-        _updater = self._updater
+-        self._updater.start()
++        if sys.platform == "win32":
++            self._updater = GitHubReleaseUpdater("phononLocal", "Phonon", "OnjLouis", "phononNVDA")
++            _updater = self._updater
++            self._updater.start()
+         categories = gui.settingsDialogs.NVDASettingsDialog.categoryClasses
+         if PhononSettingsPanel not in categories:
+             categories.append(PhononSettingsPanel)
+diff --git a/addon/synthDrivers/phononLocal/_audio.py b/addon/synthDrivers/phononLocal/_audio.py
+index b912c3b..99b76ab 100644
+--- a/addon/synthDrivers/phononLocal/_audio.py
++++ b/addon/synthDrivers/phononLocal/_audio.py
+@@ -1,8 +1,10 @@
+ # SPDX-License-Identifier: GPL-2.0-or-later
+ """Convert native float PCM and apply NVDA's streaming Sonic controls."""
+ from collections import deque
++import os
++import sys
+ 
+-from ._runtime import SAMPLE_RATE
++from ._runtime import BIN, SAMPLE_RATE
+ 
+ PAUSE_LENGTHS = {"shorter": "Shorter", "default": "Default", "longer": "Longer"}
+ _FRAME_MS = 5
+@@ -49,6 +51,13 @@ def _quiet_decoder_start(pcm):
+     return pcm
+ 
+ 
++def _use_bundled_sonic(sonic):
++    # Linda keeps NVDA's _sonic, which loads synthDrivers/sonic.dll. Where that is absent, use the
++    # add-on's build of the same Sonic; a Sonic Linda provides itself is left in place.
++    if sonic.sonicLib is None and not os.path.isfile(sonic.SONIC_DLL_PATH):
++        sonic.SONIC_DLL_PATH = str(BIN / "libsonic.so")
++
++
+ def percent(value):
+     return max(0, min(100, int(value)))
+ 
+@@ -99,6 +108,8 @@ class PauseAdjuster:
+ class Processor:
+     def __init__(self, rate, pitch, volume, boost, trim_leading_silence=False):
+         from synthDrivers import _sonic
++        if sys.platform != "win32":
++            _use_bundled_sonic(_sonic)
+         _sonic.initialize()
+         self._mute = percent(volume) == 0
+         self._check_decoder_start = trim_leading_silence and not self._mute
+diff --git a/addon/synthDrivers/phononLocal/_runtime.py b/addon/synthDrivers/phononLocal/_runtime.py
+index 9420a18..6442db8 100644
+--- a/addon/synthDrivers/phononLocal/_runtime.py
++++ b/addon/synthDrivers/phononLocal/_runtime.py
+@@ -25,16 +25,39 @@ _DLL_LOCK = threading.Lock()
+ _VULKAN = None
+ _GPU_INIT_LOCK = threading.Lock()
+ _GPU_UNAVAILABLE = set()
++if sys.platform == "win32":
++    LIBRARIES = ("ptts_ffi.dll", "libunwind.dll")
++else:
++    # The shared object needs only libc, libm and libgcc_s; ash opens the Vulkan loader itself.
++    # libsonic.so stands in for NVDA's sonic.dll, which Linda's synthDrivers._sonic looks for.
++    LIBRARIES = ("libptts_ffi.so", "libsonic.so")
++    # The x86-64-v3 instructions the runtime is compiled for, as /proc/cpuinfo names them.
++    _X86_64_V3 = frozenset(("avx", "avx2", "bmi1", "bmi2", "f16c", "fma", "abm", "movbe", "xsave"))
+ 
+ 
+ def _vulkan_loader():
+     global _VULKAN
+     if _VULKAN is None:
+-        loader = Path(os.environ['SystemRoot']) / 'System32' / 'vulkan-1.dll'
+-        _VULKAN = C.WinDLL(str(loader), winmode=LOAD_LIBRARY_SEARCH_SYSTEM32)
++        if sys.platform == "win32":
++            loader = Path(os.environ['SystemRoot']) / 'System32' / 'vulkan-1.dll'
++            _VULKAN = C.WinDLL(str(loader), winmode=LOAD_LIBRARY_SEARCH_SYSTEM32)
++        else:
++            _VULKAN = C.CDLL("libvulkan.so.1")
+     return _VULKAN
+ 
+ 
++def _cpu_flags(path="/proc/cpuinfo"):
++    try:
++        with open(path, encoding="ascii", errors="replace") as info:
++            for line in info:
++                key, _, value = line.partition(":")
++                if key.strip() == "flags":
++                    return frozenset(value.split())
++    except OSError:
++        pass
++    return frozenset()
++
++
+ class NativeError(RuntimeError):
+     pass
+ 
+@@ -45,13 +68,16 @@ class Result(C.Structure):
+ 
+ 
+ def supported():
+-    return (sys.platform == "win32" and C.sizeof(C.c_void_p) == 8
+-            and bool(C.windll.kernel32.IsProcessorFeaturePresent(40)))
++    if C.sizeof(C.c_void_p) != 8:
++        return False
++    if sys.platform == "win32":
++        return bool(C.windll.kernel32.IsProcessorFeaturePresent(40))
++    return sys.platform.startswith("linux") and os.uname().machine == "x86_64" and _X86_64_V3 <= _cpu_flags()
+ 
+ 
+ def available():
+     return supported() and all(path.is_file() for path in (
+-        BIN / "ptts_ffi.dll", BIN / "libunwind.dll", MODEL / "config.json",
++        *(BIN / name for name in LIBRARIES), MODEL / "config.json",
+         MODEL / "tokenizer.json", MODEL / "model.safetensors"))
+ 
+ 
+@@ -65,8 +91,11 @@ def _library():
+     with _DLL_LOCK:
+         if _DLL is not None:
+             return _DLL
+-        with os.add_dll_directory(str(BIN)):
+-            library = C.CDLL(str(BIN / "ptts_ffi.dll"))
++        if sys.platform == "win32":
++            with os.add_dll_directory(str(BIN)):
++                library = C.CDLL(str(BIN / LIBRARIES[0]))
++        else:
++            library = C.CDLL(str(BIN / LIBRARIES[0]))
+         for name, result, arguments in (
+             ("ptts_new", C.c_void_p, [C.c_char_p, C.c_uint32, C.c_char_p]),
+             ("ptts_new_vulkan", C.c_void_p, [C.c_char_p, C.c_char_p, C.c_char_p]),
