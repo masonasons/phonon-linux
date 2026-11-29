@@ -1,0 +1,129 @@
+# Build, test and publish every commit to main as the rolling "latest" release.
+#
+# The release's assets keep fixed names, so these links always give the newest build:
+#   releases/latest/download/phonon-linda-x86_64.nvda-addon
+#   releases/latest/download/phonon-speechd-x86_64.tar.gz
+name: Build and release
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    # Fedora, where this is developed: Rust, glslc and Speech Dispatcher 0.12's module library are
+    # all packaged. The binaries need a glibc at least as new as this image's.
+    container: fedora:latest
+    env:
+      CARGO_HOME: ${{ github.workspace }}/.cargo-home
+    steps:
+      - name: Install build tools
+        run: >
+          dnf install -y --setopt=install_weak_deps=False
+          git make gcc rust cargo glslc speech-dispatcher-devel
+          python3 curl tar gzip findutils diffutils which
+
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Trust the checkout
+        run: git config --global --add safe.directory '*'
+
+      - name: Cache Cargo downloads and the native build
+        uses: actions/cache@v4
+        with:
+          path: |
+            .cargo-home/registry
+            .cargo-home/git
+            build/xn-ptts/target
+          key: native-${{ hashFiles('native/build.sh', 'upstream/phononNVDA/native/*.patch') }}
+          restore-keys: native-
+
+      - name: Cache the model and voices
+        uses: actions/cache@v4
+        with:
+          path: build/data/phonon
+          key: data-${{ hashFiles('scripts/fetch-data.sh') }}
+
+      - name: Build the native libraries
+        run: make native
+
+      - name: Fetch the model and voices
+        run: '[ -f build/data/phonon/model.safetensors ] || make data'
+
+      - name: Build
+        run: |
+          make speechd
+          make addon
+          make package
+          mv dist/phonon-*-x86_64.nvda-addon dist/phonon-linda-x86_64.nvda-addon
+
+      - name: Test
+        env:
+          # No GPU here; the protocol test checks the CPU path.
+          PHONON_TEST_CPU: "1"
+        run: make check
+
+      - name: Describe the build
+        run: |
+          version=$(sed -n 's/^version = //p' build/linda/addon/manifest.ini)
+          {
+            echo "Built from ${GITHUB_SHA::7} (phononNVDA $(git -C upstream/phononNVDA describe --tags --always))."
+            echo
+            echo "- **phonon-linda-x86_64.nvda-addon**: the Linda add-on, version $version."
+            echo "- **phonon-speechd-x86_64.tar.gz**: the Speech Dispatcher module with its libraries and model. Unpack it and run \`./install.sh\`."
+            echo
+            echo "x86-64 with AVX2. Built on $(. /etc/os-release && echo "$PRETTY_NAME"), glibc $(ldd --version | head -1 | awk '{print $NF}')."
+          } > dist/notes.md
+          cat dist/notes.md
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: phonon-linux
+          path: |
+            dist/phonon-linda-x86_64.nvda-addon
+            dist/phonon-speechd-x86_64.tar.gz
+            dist/notes.md
+          compression-level: 0
+          retention-days: 7
+
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    # One release update at a time, never cancelled half way through replacing assets.
+    concurrency:
+      group: release-latest
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: phonon-linux
+          path: dist
+
+      - name: Replace the latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release delete latest --cleanup-tag --yes || true
+          gh release create latest \
+            --target "$GITHUB_SHA" \
+            --title "Latest build (${GITHUB_SHA::7})" \
+            --notes-file dist/notes.md \
+            --latest \
+            dist/phonon-linda-x86_64.nvda-addon \
+            dist/phonon-speechd-x86_64.tar.gz

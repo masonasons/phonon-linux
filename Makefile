@@ -4,6 +4,7 @@
 #   make data        the model and voices into build/data/phonon, from phononNVDA's signed release
 #   make speechd     build/speechd/sd_phonon
 #   make addon       dist/phonon-<version>-linux.<n>-x86_64.nvda-addon for Linda
+#   make package     dist/phonon-speechd-x86_64.tar.gz: sd_phonon, libraries, model and install.sh
 #   make check       unit, native and Speech Dispatcher protocol tests
 #   make test-linda  the add-on as Linda's synth in Linda's sandboxed rig (LINDA=../linda)
 #   make install     sd_phonon, its library, configuration and model under PREFIX (default /usr/local)
@@ -33,7 +34,7 @@ SPEECHD_LIBS   := $(shell pkg-config --libs-only-L speech-dispatcher 2>/dev/null
 # PREFIX/libexec/speech-dispatcher-modules install, or in the build tree.
 RPATH      ?= $(PHONON_LIBDIR)
 
-.PHONY: all native data speechd addon check test-unit test-native test-speechd test-linda install install-user uninstall uninstall-user clean
+.PHONY: all native data speechd addon check test-unit test-native test-speechd test-linda package install install-user uninstall uninstall-user clean
 
 all: speechd addon
 
@@ -57,6 +58,9 @@ speechd/voices.h: scripts/gen-voices.py upstream/phononNVDA/addon/synthDrivers/p
 
 addon: $(NATIVE)
 	python3 -I linda/build.py
+
+package: $(MODULE)
+	scripts/package-speechd.sh
 
 check: test-unit test-native test-speechd
 

@@ -27,14 +27,21 @@ done
 [ -f "$patches/ptts-windows.patch" ] || {
 	echo "build.sh: upstream/phononNVDA is missing; run: git submodule update --init" >&2; exit 1; }
 
-if [ ! -d "$src/.git" ]; then
-	git clone --quiet "$XN_PTTS_URL" "$src"
-fi
+# Fetch only the pinned commit. The directory may already exist without a repository, as when a
+# cached target/ is restored into it, so it is initialised in place rather than cloned.
+checkout_pinned() { # url revision directory
+	mkdir -p "$3"
+	if [ ! -d "$3/.git" ]; then
+		git -C "$3" init --quiet
+		git -C "$3" remote add origin "$1"
+	fi
+	git -C "$3" cat-file -e "$2^{commit}" 2>/dev/null || git -C "$3" fetch --quiet --depth 1 origin "$2"
+	# Start from the pinned revision every time so patches never stack.
+	git -C "$3" checkout --quiet --force "$2"
+	git -C "$3" clean --quiet -fdx -e target
+}
+checkout_pinned "$XN_PTTS_URL" "$XN_PTTS_REV" "$src"
 cd "$src"
-git fetch --quiet origin "$XN_PTTS_REV" 2>/dev/null || true
-# Start from the pinned revision every time so patches never stack.
-git checkout --quiet --force "$XN_PTTS_REV"
-git clean --quiet -fdx -e target
 
 apply() { git apply --whitespace=nowarn "$patches/$1.patch"; echo "applied $1"; }
 apply ptts-windows
@@ -67,11 +74,7 @@ install -m 0644 ptts-ffi/include/ptts.h "$out/ptts.h"
 echo "built $out/libptts_ffi.so (xn crate sha256 $actual)"
 
 sonic=$root/build/sonic
-if [ ! -d "$sonic/.git" ]; then
-	git clone --quiet "$SONIC_URL" "$sonic"
-fi
-git -C "$sonic" fetch --quiet origin "$SONIC_REV" 2>/dev/null || true
-git -C "$sonic" checkout --quiet --force "$SONIC_REV"
+checkout_pinned "$SONIC_URL" "$SONIC_REV" "$sonic"
 "${CC:-cc}" -O2 -fPIC -shared -march=x86-64-v3 -Wl,-soname,libsonic.so -Wl,-s \
 	"$sonic/sonic.c" -lm -o "$out/libsonic.so"
 install -m 0644 "$sonic/sonic.h" "$out/sonic.h"

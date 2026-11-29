@@ -67,7 +67,11 @@ class NativeTests(unittest.TestCase):
 			C.CDLL("libvulkan.so.1")
 		except OSError:
 			self.skipTest("no Vulkan loader")
-		for adapter_id, name in runtime.gpu_adapters():
+		try:
+			adapters = runtime.gpu_adapters()
+		except runtime.NativeError:
+			self.skipTest("a Vulkan loader but no usable driver")
+		for adapter_id, name in adapters:
 			self.assertEqual(len(bytes.fromhex(adapter_id)), runtime.ADAPTER_ID_BYTES)
 			self.assertTrue(name)
 
